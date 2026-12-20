@@ -58,6 +58,7 @@ from agentcc.org_config_defaults import (
 from agentcc.permissions import (
     GatewaySettingsWritePermissionMixin,
     IsOrgGatewayAdmin,
+    IsOrgMember,
     is_gateway_admin,
 )
 from agentcc.serializers.contracts import (
@@ -85,6 +86,8 @@ from agentcc.serializers.contracts import (
     GatewayMCPPromptGetResponseSerializer,
     GatewayMCPResourceReadRequestSerializer,
     GatewayMCPResourceReadResponseSerializer,
+    GatewayMCPServedToolsQuerySerializer,
+    GatewayMCPServedToolsResponseSerializer,
     GatewayMCPServerRemoveRequestSerializer,
     GatewayMCPServerUpdateRequestSerializer,
     GatewayMCPServerUpdateResponseSerializer,
@@ -167,6 +170,7 @@ from agentcc.services.delegated_availability import (
 from agentcc.services.gateway_client import (
     AGENTCC_GATEWAY_URL,
     GatewayClientError,
+    gateway_error_code,
     get_gateway_client,
 )
 from agentcc.services.gateway_runtime import (
@@ -218,7 +222,7 @@ from model_hub.services.gateway_provider_keys import (
 )
 from tfc.constants.roles import OrganizationRoles
 from tfc.permissions.rbac import _is_workspace_bound_key
-from tfc.utils.api_contracts import validated_request
+from tfc.utils.api_contracts import ExplicitQueryAutoSchema, validated_request
 from tfc.utils.base_viewset import (
     _reads_every_workspace,
     reads_no_workspace_rows,
@@ -772,6 +776,19 @@ def _summarize_provider_stats(
     }
 
 
+MCP_SERVED_TOOLS_ERROR_RESPONSES = dict.fromkeys(
+    (400, 401, 403, 404, 502), AgentccErrorResponseSerializer
+)
+
+MCP_SERVED_TOOLS_NOT_FOUND = {
+    "org_not_found": "This organization has no MCP configuration on the gateway.",
+    "virtual_server_not_found": "The virtual server was not found.",
+    "key_not_found": "The API key was not found.",
+    "server_not_found": "The MCP server was not found.",
+}
+MCP_RUNTIME_UNAVAILABLE = "The gateway's MCP runtime could not answer. Retry shortly."
+
+
 class AgentccGatewayViewSet(GatewaySettingsWritePermissionMixin, ViewSet):
     """
     Stateless proxy to the Go gateway (configured via env vars).
@@ -826,6 +843,10 @@ class AgentccGatewayViewSet(GatewaySettingsWritePermissionMixin, ViewSet):
         # GatewaySettingsWritePermissionMixin asks for, checked first; the
         # admin actions also need an organization Owner or Admin.
         permissions = list(super().get_permissions())
+        if self.action == "mcp_served_tools" and not any(
+            isinstance(p, IsOrgMember) for p in permissions
+        ):
+            permissions.append(IsOrgMember())
         if self.action in self._ADMIN_WRITE_ACTIONS:
             permissions.append(IsOrgGatewayAdmin())
         if (
@@ -3272,6 +3293,59 @@ class AgentccGatewayViewSet(GatewaySettingsWritePermissionMixin, ViewSet):
             and (tool.get("server_id") or tool.get("server")) in servers
         ]
         return self._gm.success_response(tools)
+
+    @validated_request(
+        auto_schema=ExplicitQueryAutoSchema,
+        query_serializer=GatewayMCPServedToolsQuerySerializer,
+        responses={
+            200: GatewayMCPServedToolsResponseSerializer,
+            **MCP_SERVED_TOOLS_ERROR_RESPONSES,
+        },
+        reject_unknown_fields=True,
+    )
+    @action(
+        detail=True,
+        methods=["get"],
+        url_path="mcp-served-tools",
+        permission_classes=[IsAuthenticated, IsOrgMember],
+    )
+    def mcp_served_tools(self, request, pk=None):
+        """The tools the gateway's MCP runtime serves this organization.
+
+        Any active member, Viewer and up, as for the other MCP reads. vs,
+        key_id and server_id narrow the list; the organization is the
+        caller's own.
+        """
+        query = request.validated_query_data
+        try:
+            status, body = get_gateway_client().mcp_served_tools(
+                self._current_org_id(request),
+                vs=query.get("vs", ""),
+                key_id=query.get("key_id", ""),
+                server_id=query.get("server_id", ""),
+            )
+        except GatewayClientError as e:
+            log_failure(logger, "mcp_served_tools_gateway_error", e)
+            return self._gm.custom_error_response(
+                502, MCP_RUNTIME_UNAVAILABLE, code="gateway_unavailable"
+            )
+        if status == 200 and isinstance(body, dict):
+            tools = body.get("tools") or []
+            if isinstance(tools, list):
+                return self._gm.success_response(tools)
+        code = gateway_error_code(body)
+        if status == 404 and code in MCP_SERVED_TOOLS_NOT_FOUND:
+            return self._gm.custom_error_response(
+                404, MCP_SERVED_TOOLS_NOT_FOUND[code], code=code
+            )
+        logger.warning(
+            "mcp_served_tools_gateway_refused",
+            gateway_status=status,
+            gateway_code=code,
+        )
+        return self._gm.custom_error_response(
+            502, MCP_RUNTIME_UNAVAILABLE, code="gateway_unavailable"
+        )
 
     @validated_request(
         request_serializer=GatewayMCPServerUpdateRequestSerializer,

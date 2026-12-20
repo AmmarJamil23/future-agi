@@ -74,6 +74,28 @@ def _note_missing_admin_token(token):
 _note_missing_admin_token(AGENTCC_ADMIN_TOKEN)
 
 
+_GATEWAY_PUBLIC_MESSAGES = {
+    "decisions_not_supported": (
+        "This gateway version doesn't list decision models. "
+        "Update the gateway to use them."
+    ),
+}
+
+
+def gateway_error_code(body):
+    """The error code of a gateway error reply, or "".
+
+    The admin API sends either {"error": "<code>"} or
+    {"error": {"code": "<code>", ...}}.
+    """
+    if not isinstance(body, dict):
+        return ""
+    error = body.get("error")
+    if isinstance(error, dict):
+        error = error.get("code")
+    return error if isinstance(error, str) else ""
+
+
 class GatewayClientError(Exception):
     def __init__(
         self, message, status_code=None, error_code=None, plain_error_code=None
@@ -89,7 +111,9 @@ class GatewayClientError(Exception):
 
     @property
     def public_message(self):
-        return "The gateway service is temporarily unavailable."
+        return _GATEWAY_PUBLIC_MESSAGES.get(
+            self.error_code, "The gateway service is temporarily unavailable."
+        )
 
 
 class GatewayClient:
@@ -457,6 +481,36 @@ class GatewayClient:
         """Probe an upstream MCP server through the gateway egress guard."""
         return self._request("POST", "/-/mcp/probe", json_body=payload)
 
+    def _mcp_admin_request(self, method, path, *, params=None, json_body=None):
+        """Call a gateway MCP admin route and return (status_code, body)."""
+        url = f"{self.admin_base_url}{path}"
+        try:
+            with httpx.Client(timeout=DEFAULT_TIMEOUT) as client:
+                resp = client.request(
+                    method,
+                    url,
+                    headers=self._headers(),
+                    params=params,
+                    json=json_body,
+                )
+        except httpx.TimeoutException as e:
+            raise GatewayClientError(
+                "Gateway request timed out",
+                status_code=504,
+                error_code="timeout",
+            ) from e
+        except httpx.HTTPError as e:
+            raise GatewayClientError(
+                f"Gateway request failed: {type(e).__name__}",
+                status_code=502,
+                error_code="gateway_unavailable",
+            ) from e
+        try:
+            body = resp.json() if resp.content else None
+        except ValueError:
+            body = None
+        return resp.status_code, body
+
     def mcp_tools(self, org_id=None, vs=None):
         """Get registered MCP tools for an organization and optional virtual server."""
         params = {}
@@ -465,6 +519,15 @@ class GatewayClient:
         if vs:
             params["vs"] = vs
         return self._request("GET", "/-/mcp/tools", params=params or None)
+
+    def mcp_served_tools(self, org_id, vs="", key_id="", server_id=""):
+        """The tools the gateway serves org_id, optionally narrowed to one
+        virtual server, key or upstream server: (status, body)."""
+        params = {"org_id": str(org_id)}
+        for name, value in (("vs", vs), ("key_id", key_id), ("server_id", server_id)):
+            if value:
+                params[name] = value
+        return self._mcp_admin_request("GET", "/-/mcp/served-tools", params=params)
 
     def mcp_test_tool(self, name, arguments=None):
         """Execute an MCP tool call in the playground."""
@@ -613,6 +676,34 @@ class GatewayClient:
         """GET /-/orgs/{org_id}/models -- enriched models visible to the org."""
         encoded_org = quote(str(org_id), safe="")
         return self._request("GET", f"/-/orgs/{encoded_org}/models")
+
+    def get_decision_models(self, org_id):
+        """The org's BYOK decision catalog, using the gateway's public projection.
+
+        An internal key cannot list /v1/decisions/models: that route needs a
+        customer key. The admin sibling reads the same catalog for this org
+        without creating a key or falling back to node-wide providers.
+        """
+        encoded_org = quote(str(org_id), safe="")
+        try:
+            listing = self._request("GET", f"/-/orgs/{encoded_org}/decisions/models")
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            raise GatewayClientError("Invalid gateway response.", 502) from error
+        except GatewayClientError as error:
+            if error.status_code == 404 and error.error_code == "not_found":
+                raise GatewayClientError(
+                    "Gateway has no decision-model listing.",
+                    501,
+                    "decisions_not_supported",
+                ) from error
+            raise
+        if (
+            not isinstance(listing, dict)
+            or listing.get("object") != "list"
+            or not isinstance(listing.get("data"), list)
+        ):
+            raise GatewayClientError("Invalid gateway response.", 502)
+        return listing
 
     def get_catalog(self):
         return self._request("GET", "/-/catalog")

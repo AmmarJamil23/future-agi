@@ -36,6 +36,11 @@ def is_gateway_admin(request) -> bool:
     )
 
 
+MEMBERSHIP_REQUIRED = (
+    "Only active members of the organization can view this gateway resource."
+)
+
+
 class IsOrgGatewayAdmin(BasePermission):
     """Allow organization Owners and Admins to modify gateway configuration."""
 
@@ -43,6 +48,20 @@ class IsOrgGatewayAdmin(BasePermission):
 
     def has_permission(self, request, view):
         return is_gateway_admin(request)
+
+
+class IsOrgMember(BasePermission):
+    """Allow active members of request.organization, Viewer and up."""
+
+    message = MEMBERSHIP_REQUIRED
+
+    def has_permission(self, request, view):
+        user = getattr(request, "user", None)
+        organization = getattr(request, "organization", None)
+        if user is None or not user.is_authenticated or organization is None:
+            return False
+        level = user.get_membership_level(organization)
+        return level is not None and level >= Level.VIEWER
 
 
 if TYPE_CHECKING:

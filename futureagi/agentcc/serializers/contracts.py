@@ -820,3 +820,72 @@ class SpendSummaryResultSerializer(serializers.Serializer):
 class SpendSummaryResponseSerializer(serializers.Serializer):
     status = serializers.BooleanField()
     result = SpendSummaryResultSerializer()
+
+
+class AgentccDecisionModelPricingSerializer(serializers.Serializer):
+    input_per_mtok = serializers.FloatField()
+    output_per_mtok = serializers.FloatField()
+
+
+class AgentccDecisionModelSerializer(serializers.Serializer):
+    id = serializers.CharField()
+    object = serializers.CharField()
+    provider = serializers.CharField(help_text=PROVIDER_KEY_HELP_TEXT)
+    format = serializers.CharField()
+    pricing = AgentccDecisionModelPricingSerializer(
+        required=False,
+        help_text="Absent when the gateway has no price for the model.",
+    )
+
+
+class AgentccDecisionModelListSerializer(serializers.Serializer):
+    object = serializers.CharField()
+    data = AgentccDecisionModelSerializer(many=True)  # type: ignore[assignment]
+
+
+class AgentccDecisionModelListResponseSerializer(serializers.Serializer):
+    status = serializers.BooleanField()
+    result = AgentccDecisionModelListSerializer()
+
+
+class GatewayMCPServedToolsQuerySerializer(serializers.Serializer):
+    """Optional narrowing; an empty value means no narrowing."""
+
+    vs = serializers.CharField(required=False, allow_blank=True, max_length=256)
+    key_id = serializers.CharField(required=False, allow_blank=True, max_length=256)
+    server_id = serializers.CharField(required=False, allow_blank=True, max_length=256)
+
+
+class GatewayMCPServedToolIdentitySerializer(serializers.Serializer):
+    platform = serializers.CharField()
+    toolkit_slug = serializers.CharField(allow_blank=True)
+    toolkit_name = serializers.CharField(allow_blank=True)
+    source = serializers.CharField(required=False, allow_blank=True)  # type: ignore[assignment]
+
+
+class GatewayMCPServedToolPriceSerializer(serializers.Serializer):
+    sku = serializers.CharField()
+    usd_per_unit_billed = serializers.FloatField()
+    markup_percent = serializers.FloatField()
+
+
+class GatewayMCPServedToolSerializer(serializers.Serializer):
+    name = serializers.CharField()
+    server_id = serializers.CharField()
+    upstream_name = serializers.CharField()
+    revision = serializers.CharField(required=False, allow_blank=True)
+    quarantined = serializers.BooleanField()
+    identity = GatewayMCPServedToolIdentitySerializer(required=False)
+    annotations = serializers.DictField(required=False)
+    price = GatewayMCPServedToolPriceSerializer(required=False)
+    description = serializers.CharField(required=False, allow_blank=True)
+    input_schema = serializers.DictField(required=False)
+    version = serializers.CharField(required=False, allow_blank=True)
+    deprecated = serializers.BooleanField(required=False)
+    deprecation_message = serializers.CharField(required=False, allow_blank=True)
+    replaced_by = serializers.CharField(required=False, allow_blank=True)
+
+
+class GatewayMCPServedToolsResponseSerializer(serializers.Serializer):
+    status = serializers.BooleanField()
+    result = GatewayMCPServedToolSerializer(many=True)
